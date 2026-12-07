@@ -1,4 +1,4 @@
-# Real-Time ML Feature Store & Serving Platform (checking/testing)
+# Real-Time ML Feature Store & Serving Platform (checking/testing: change 2)
 
 A production-style machine learning serving system that combines **event streaming, online feature retrieval, deterministic model routing, observability, and automated CI** in a containerized architecture.
 
