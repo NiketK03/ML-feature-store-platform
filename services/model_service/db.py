@@ -1,6 +1,6 @@
 import os
-import psycopg
 
+import psycopg
 
 DB_CONFIG = {
     "host": os.getenv("PGHOST", "postgres"),

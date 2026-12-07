@@ -1,3 +1,9 @@
-.venv*
+.venv/
 pycache/
 __pycache__/
+/docs/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+.idea/

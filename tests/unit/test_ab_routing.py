@@ -1,10 +1,4 @@
-import sys
-from pathlib import Path
 from services.model_service.routing import choose_model_version
-
-ROOT = Path(__file__).resolve().parents[2]
-MODEL_SERVICE_DIR = ROOT / "services" / "model_service"
-sys.path.append(str(MODEL_SERVICE_DIR))
 
 
 def test_same_user_gets_same_variant():

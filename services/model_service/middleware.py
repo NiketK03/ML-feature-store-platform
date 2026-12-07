@@ -1,8 +1,8 @@
+import logging
 import time
 import uuid
-import logging
-from starlette.middleware.base import BaseHTTPMiddleware
 
+from starlette.middleware.base import BaseHTTPMiddleware
 
 logger = logging.getLogger("model_service")
 
@@ -31,7 +31,7 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
             response.headers["X-Request-ID"] = request_id
             return response
 
-        except Exception as e:
+        except Exception:
             duration_ms = round((time.perf_counter() - start) * 1000, 2)
 
             logger.exception(
@@ -41,7 +41,6 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
                     "method": request.method,
                     "path": request.url.path,
                     "duration_ms": duration_ms,
-                    "error": str(e),
                 }
             )
 

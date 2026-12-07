@@ -1,17 +1,18 @@
-from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel
-from feast import FeatureStore
-from prometheus_fastapi_instrumentator import Instrumentator
-import joblib
-import numpy as np
+import logging
 import os
 import time
-import logging
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 
-from routing import choose_model_version
-from db import ensure_inference_events_table, insert_inference_event
-from middleware import RequestLoggingMiddleware
+import numpy as np
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from prometheus_client import CollectorRegistry
+from prometheus_fastapi_instrumentator import Instrumentator
+from pydantic import BaseModel
 
+from .middleware import RequestLoggingMiddleware
+from .routing import choose_model_version
+from .runtime import Runtime, load_runtime
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -20,25 +21,7 @@ logging.basicConfig(
 logger = logging.getLogger("model_service")
 
 
-app = FastAPI(title="Model Service")
-app.add_middleware(RequestLoggingMiddleware)
-instrumentator = Instrumentator().instrument(app)
-
-
-FEATURE_REPO = os.getenv("FEATURE_REPO", "/app/feature_store")
-ROLLOUT_PERCENT = int(os.getenv("ROLLOUT_PERCENT", "20"))
-SMOKE_TEST_MODE = os.getenv("SMOKE_TEST_MODE", "false").lower() == "true"
-
-
-if not SMOKE_TEST_MODE:
-    store = FeatureStore(repo_path=FEATURE_REPO)
-    MODELS = {
-        "v1": joblib.load("/app/services/model_training/models/model.joblib"),
-        "v2": joblib.load("/app/services/model_training/models/model_2.joblib"),
-    }
-else:
-    store = None
-    MODELS = {}
+router = APIRouter()
 
 
 FEATURE_REFS = [
@@ -67,56 +50,41 @@ class PredictionRequest(BaseModel):
     user_id: int
     item_id: int
 
-
-@app.on_event("startup")
-def startup_event():
-    instrumentator.expose(app)
-
-    if not SMOKE_TEST_MODE:
-        ensure_inference_events_table()
-
-    logger.info(
-        {
-            "event": "startup_complete",
-            "smoke_test_mode": SMOKE_TEST_MODE,
-            "available_models": list(MODELS.keys()),
-            "rollout_percent_v2": ROLLOUT_PERCENT,
-        }
-    )
-
-
-@app.get("/health")
-def health():
+@router.get("/health")
+def health(request: Request):
+    runtime = request.app.state.runtime
     return {
         "status": "healthy",
-        "smoke_test_mode": SMOKE_TEST_MODE,
-        "available_model_versions": list(MODELS.keys()),
-        "rollout_percent_v2": ROLLOUT_PERCENT,
+        "smoke_test_mode": runtime.smoke_test_mode,
+        "available_model_versions": list(runtime.models.keys()),
+        "rollout_percent_v2": runtime.rollout_percent,
     }
 
 
-def safe_insert_event(payload: dict) -> None:
-    if SMOKE_TEST_MODE:
+def safe_insert_event(runtime: Runtime, payload: dict) -> None:
+    if runtime.smoke_test_mode:
         return
 
     try:
-        insert_inference_event(payload)
+        runtime.record_event(payload)
     except Exception:
         logger.exception({"event": "inference_event_insert_failed", "payload": payload})
 
 
-@app.post("/predict")
+@router.post("/predict")
 def predict(req: PredictionRequest, request: Request):
-    if SMOKE_TEST_MODE:
+
+    runtime = request.app.state.runtime
+    if runtime.smoke_test_mode:
         raise HTTPException(status_code=503, detail="Predict disabled in smoke test mode")
 
     request_id = getattr(request.state, "request_id", None)
     start = time.perf_counter()
-    model_version = choose_model_version(req.user_id)
-    model = MODELS[model_version]
+    model_version = choose_model_version(req.user_id, rollout_percent=runtime.rollout_percent,)
+    model = runtime.models[model_version]
 
     try:
-        online = store.get_online_features(
+        online = runtime.store.get_online_features(
             features=FEATURE_REFS,
             entity_rows=[{"user_id": req.user_id, "item_id": req.item_id}],
             full_feature_names=True,
@@ -136,6 +104,7 @@ def predict(req: PredictionRequest, request: Request):
             latency_ms = round((time.perf_counter() - start) * 1000, 2)
 
             safe_insert_event(
+                runtime,
                 {
                     "request_id": request_id,
                     "user_id": req.user_id,
@@ -157,6 +126,7 @@ def predict(req: PredictionRequest, request: Request):
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
 
         safe_insert_event(
+            runtime,
             {
                 "request_id": request_id,
                 "user_id": req.user_id,
@@ -187,6 +157,7 @@ def predict(req: PredictionRequest, request: Request):
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
 
         safe_insert_event(
+            runtime,
             {
                 "request_id": request_id,
                 "user_id": req.user_id,
@@ -207,8 +178,42 @@ def predict(req: PredictionRequest, request: Request):
                 "user_id": req.user_id,
                 "item_id": req.item_id,
                 "model_version": model_version,
-                "error": str(e),
             }
         )
 
         raise HTTPException(status_code=500, detail="Internal server error")
+
+
+def create_app(
+    runtime_loader: Callable[[], Runtime] = load_runtime,
+    registry: CollectorRegistry | None = None,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        runtime = runtime_loader()
+        application.state.runtime = runtime
+
+        logger.info(
+            {
+                "event": "startup_complete",
+                "smoke_test_mode": runtime.smoke_test_mode,
+                "available_models": list(runtime.models.keys()),
+                "rollout_percent_v2": runtime.rollout_percent,
+            }
+        )
+        yield
+
+    application = FastAPI(
+        title="Model Service",
+        lifespan=lifespan,
+    )
+    application.add_middleware(RequestLoggingMiddleware)
+    application.include_router(router)
+    Instrumentator(registry=registry).instrument(
+        application
+    ).expose(application)
+
+    return application
+
+
+app = create_app()
