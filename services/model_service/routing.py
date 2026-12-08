@@ -1,6 +1,7 @@
 import hashlib
 import os
 
+
 def get_rollout_percent() -> int:
     return int(os.getenv("ROLLOUT_PERCENT", "20"))
 
